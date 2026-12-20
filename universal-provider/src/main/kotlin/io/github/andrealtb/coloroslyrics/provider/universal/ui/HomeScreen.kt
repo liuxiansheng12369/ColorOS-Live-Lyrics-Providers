@@ -27,6 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.andrealtb.coloroslyrics.provider.universal.R
+import io.github.andrealtb.coloroslyrics.provider.universal.SearchTarget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -40,7 +41,7 @@ fun HomeScreen(
     artworkBitmap: Bitmap?,
     onRefreshSnapshot: () -> Unit,
     onConfirmNoLyric: () -> Unit,
-    onNavigateToSearch: (String) -> Unit,
+    onNavigateToSearch: (SearchTarget) -> Unit,
     onLanguageSelected: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -79,7 +80,8 @@ fun HomeScreen(
 
     // system_server's rows also change when a skipped track's fetch finishes.
     val serverHistory = UniversalLyricHistory.snapshotKeys.joinToString("\n") { snapshotMap[it].orEmpty() }
-    LaunchedEffect(currentTitle, currentArtist, lyricSource, lyricStatus, serverHistory) {
+    val historyCleared = snapshotMap[UniversalLyricHistory.SNAPSHOT_HISTORY_CLEARED] == "true"
+    LaunchedEffect(currentTitle, currentArtist, lyricSource, lyricStatus, serverHistory, historyCleared) {
         historyList = withContext(UniversalAppIo.dispatcher) {
             // Idempotent with SnapshotReceiver; recording here keeps the list in step with this snapshot.
             UniversalLyricHistory.record(context, snapshotMap)
@@ -314,10 +316,13 @@ fun HomeScreen(
                                     val artist = it.artist.ifBlank {
                                         withContext(UniversalAppIo.dispatcher) { lookupArtist(context, it.title) }
                                     }
-                                    val query = listOf(it.title, artist)
-                                        .filter { value -> value.isNotBlank() && value != "—" }
-                                        .joinToString(" ")
-                                    onNavigateToSearch(query)
+                                    onNavigateToSearch(
+                                        SearchTarget(
+                                            title = it.title,
+                                            artist = artist.takeUnless { value -> value == "—" }.orEmpty(),
+                                            fromHistory = true
+                                        )
+                                    )
                                 }
                             }
                         },

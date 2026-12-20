@@ -28,12 +28,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.andrealtb.coloroslyrics.provider.universal.NoLyricPolicy
 import io.github.andrealtb.coloroslyrics.provider.universal.R
+import io.github.andrealtb.coloroslyrics.provider.universal.SearchTarget
+import io.github.andrealtb.coloroslyrics.provider.universal.SearchTargetPolicy
+import io.github.andrealtb.coloroslyrics.provider.universal.UniversalLyricHistory
 import io.github.andrealtb.coloroslyrics.provider.universal.UniversalSnapshotStore
 import io.github.andrealtb.coloroslyrics.provider.universal.UniversalAppNetwork
 import io.github.andrealtb.coloroslyrics.provider.universal.api.LyricsSourceAggregator
 import io.github.andrealtb.coloroslyrics.provider.universal.api.SearchCandidate
 import io.github.andrealtb.coloroslyrics.provider.universal.LyricsSourceConfigStore
 import io.github.andrealtb.coloroslyrics.provider.universal.UniversalLyricPayloadPolicy
+import io.github.andrealtb.coloroslyrics.provider.universal.UniversalSongOffsets
 import io.github.andrealtb.coloroslyrics.provider.universal.api.SongMatchScorer
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -59,15 +63,26 @@ private data class CandidateOrder(val bucket: Int, val priority: Int, val origin
 @Composable
 fun SearchScreen(
     state: SearchUiState,
-    initialQuery: String,
+    targetOverride: SearchTarget?,
+    searchRequestId: Long,
     currentPkg: String,
     currentTitle: String,
     currentArtist: String,
     currentGen: Long,
+    lyricVersion: String,
+    playerOffsetMs: Int,
+    songOffsetMs: Int,
+    onClearTargetOverride: () -> Unit,
     onLyricBound: () -> Unit
 ) {
     val context = LocalContext.current
+    var showSongOffset by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val target = SearchTargetPolicy.resolve(targetOverride, currentTitle, currentArtist)
+    val targetTitle = target.title
+    val targetArtist = target.artist
+    val isEditingHistory = target.fromHistory
+    val effectiveGen = if (isEditingHistory) -1L else currentGen
     val ttmlFirstLoaded by produceState<Boolean?>(null, context) {
         value = withContext(Dispatchers.IO) {
             io.github.andrealtb.coloroslyrics.provider.universal.UniversalFeaturePrefs.ttmlFirst(context)
@@ -109,18 +124,18 @@ fun SearchScreen(
         val priority = sources.withIndex().associate { (index, id) -> id.label to index }
         val rankInSource = HashMap<String, Int>()
         val trimmedQuery = searchQuery.trim()
-        val matchesPlayingTrack = currentTitle.isNotBlank() &&
-            trimmedQuery.contains(currentTitle.trim(), ignoreCase = true)
-        val targetTitle = if (matchesPlayingTrack) currentTitle else trimmedQuery
-        val targetArtist = if (matchesPlayingTrack) currentArtist else ""
+        val matchesTargetTrack = targetTitle.isNotBlank() &&
+            trimmedQuery.contains(targetTitle.trim(), ignoreCase = true)
+        val matchTitle = if (matchesTargetTrack) targetTitle else trimmedQuery
+        val matchArtist = if (matchesTargetTrack) targetArtist else ""
         // A source disabled in the priority screen must not survive in a stale candidate list.
         return rows.filter { it.source in priority }.mapIndexed { index, item ->
             val sourceRank = rankInSource.getOrDefault(item.source, 0)
             rankInSource[item.source] = sourceRank + 1
-            val bucket = if (targetTitle.isBlank()) 0 else {
+            val bucket = if (matchTitle.isBlank()) 0 else {
                 val score = SongMatchScorer.calculate(
-                    targetTitle,
-                    targetArtist,
+                    matchTitle,
+                    matchArtist,
                     null,
                     item.title,
                     item.artist,
@@ -182,17 +197,20 @@ fun SearchScreen(
         }
     }
 
-    LaunchedEffect(initialQuery) {
-        if (initialQuery.isNotBlank()) state.query = initialQuery
+    LaunchedEffect(searchRequestId) {
+        val nextQuery = target.queryText()
+        if (nextQuery.isNotBlank() && nextQuery != state.query) {
+            state.query = nextQuery
+            state.candidates = emptyList()
+            state.statusText = ""
+        }
     }
 
     LaunchedEffect(Unit) {
         if (!state.seeded) {
             state.seeded = true
             if (state.query.isBlank()) {
-                state.query = initialQuery.ifBlank {
-                    listOf(currentTitle, currentArtist).filter { it.isNotBlank() }.joinToString(" ")
-                }
+                state.query = target.queryText()
             }
         }
     }
@@ -210,11 +228,19 @@ fun SearchScreen(
         TopAppBar(
             title = {
                 Text(
-                    stringResource(
-                        R.string.search_now_playing,
-                        currentTitle.ifBlank { stringResource(R.string.track_placeholder) },
-                        currentArtist.ifBlank { stringResource(R.string.artist_placeholder) }
-                    ),
+                    if (isEditingHistory) {
+                        stringResource(
+                            R.string.search_editing_history,
+                            targetTitle,
+                            targetArtist.ifBlank { stringResource(R.string.artist_placeholder) }
+                        )
+                    } else {
+                        stringResource(
+                            R.string.search_now_playing,
+                            currentTitle.ifBlank { stringResource(R.string.track_placeholder) },
+                            currentArtist.ifBlank { stringResource(R.string.artist_placeholder) }
+                        )
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -222,7 +248,17 @@ fun SearchScreen(
             },
             navigationIcon = {
                 IconButton(onClick = {}) {
-                    Icon(Icons.Filled.MusicNote, contentDescription = null)
+                    Icon(
+                        if (isEditingHistory) Icons.Filled.History else Icons.Filled.MusicNote,
+                        contentDescription = null
+                    )
+                }
+            },
+            actions = {
+                if (isEditingHistory && currentTitle.isNotBlank()) {
+                    TextButton(onClick = onClearTargetOverride) {
+                        Text(stringResource(R.string.action_switch_to_playing))
+                    }
                 }
             },
             windowInsets = WindowInsets.statusBars,
@@ -230,6 +266,15 @@ fun SearchScreen(
                 containerColor = MaterialTheme.colorScheme.surface
             )
         )
+
+        if (!isEditingHistory) {
+            SongOffsetRow(
+                available = currentTitle.isNotBlank() && lyricVersion.isNotBlank(),
+                playerOffsetMs = playerOffsetMs,
+                songOffsetMs = songOffsetMs,
+                onClick = { showSongOffset = true }
+            )
+        }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -316,21 +361,57 @@ fun SearchScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(state.statusText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            TextButton(onClick = {
-                val json = NoLyricPolicy.payloadJson(currentTitle, currentArtist, NoLyricPolicy.REASON_USER)
-                UniversalLyricCache.putManualBinding(context, currentTitle, currentArtist, json)
-                val intent = Intent(UniversalSnapshotStore.ACTION_INJECT_REAL_LYRIC).apply {
+            Text(
+                state.statusText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            // Undoes a manual choice, including a confirmed "no lyric", for the target track (#30).
+            TextButton(enabled = targetTitle.isNotBlank(), onClick = {
+                UniversalLyricCache.removeManualBinding(context, targetTitle, targetArtist)
+                if (isEditingHistory) {
+                    UniversalLyricHistory.removeTitle(context, targetTitle)
+                }
+                val intent = Intent(UniversalSnapshotStore.ACTION_RESTORE_AUTO_LYRIC).apply {
+                    setPackage("android")
                     putExtra(UniversalSnapshotStore.EXTRA_OWNER_PACKAGE, currentPkg)
-                    putExtra(UniversalSnapshotStore.EXTRA_GENERATION, currentGen)
-                    putExtra(UniversalSnapshotStore.EXTRA_LYRIC_INFO, json)
-                    putExtra("extra_is_manual", true)
-                    putExtra("extra_track_key", "${currentTitle.trim()}|${currentArtist.trim()}".lowercase())
+                    putExtra(UniversalSnapshotStore.EXTRA_GENERATION, effectiveGen)
+                    putExtra(UniversalSnapshotStore.EXTRA_TRACK_KEY, target.trackKey)
                     addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                     addFlags(0x01000000)
                 }
                 context.sendBroadcast(intent)
-                Toast.makeText(context, context.getString(R.string.toast_no_lyric), Toast.LENGTH_SHORT).show()
+                val message = if (isEditingHistory) {
+                    context.getString(R.string.toast_restore_auto_lyric_for, targetTitle)
+                } else {
+                    context.getString(R.string.toast_restore_auto_lyric)
+                }
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                onLyricBound()
+            }) {
+                Text(stringResource(R.string.restore_auto_lyric))
+            }
+            TextButton(enabled = targetTitle.isNotBlank(), onClick = {
+                val json = NoLyricPolicy.payloadJson(targetTitle, targetArtist, NoLyricPolicy.REASON_USER)
+                UniversalLyricCache.putManualBinding(context, targetTitle, targetArtist, json)
+                val intent = Intent(UniversalSnapshotStore.ACTION_INJECT_REAL_LYRIC).apply {
+                    setPackage("android")
+                    putExtra(UniversalSnapshotStore.EXTRA_OWNER_PACKAGE, currentPkg)
+                    putExtra(UniversalSnapshotStore.EXTRA_GENERATION, effectiveGen)
+                    putExtra(UniversalSnapshotStore.EXTRA_LYRIC_INFO, json)
+                    putExtra("extra_is_manual", true)
+                    putExtra("extra_track_key", target.trackKey)
+                    addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                    addFlags(0x01000000)
+                }
+                context.sendBroadcast(intent)
+                val message = if (isEditingHistory) {
+                    context.getString(R.string.toast_no_lyric_for, targetTitle)
+                } else {
+                    context.getString(R.string.toast_no_lyric)
+                }
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                 onLyricBound()
             }) {
                 Text(stringResource(R.string.confirm_no_lyric))
@@ -347,6 +428,10 @@ fun SearchScreen(
                         .fillMaxWidth()
                         .height(170.dp)
                         .clickable {
+                            if (targetTitle.isBlank()) {
+                                Toast.makeText(context, context.getString(R.string.search_no_target_hint), Toast.LENGTH_SHORT).show()
+                                return@clickable
+                            }
                             scope.launch(Dispatchers.IO) {
                                 UniversalAppNetwork.initialize(context)
                                 val probed = probes[item.source + item.id] as? CandidateProbe.Done
@@ -354,10 +439,10 @@ fun SearchScreen(
                                     ?: LyricsSourceAggregator.shared.fetchByCandidate(item, preferTtml = ttmlFirst)
                                 if (result != null && result.lyric.isNotBlank()) {
                                     val json = JSONObject().apply {
-                                        put("songName", currentTitle.ifBlank { result.title })
-                                        put("artist", currentArtist.ifBlank { result.artist })
+                                        put("songName", targetTitle)
+                                        put("artist", targetArtist.ifBlank { result.artist })
                                         put("album", item.album)
-                                        put("songId", "universal-$currentGen")
+                                        put("songId", "universal-$effectiveGen")
                                         put("lyricType", 0)
                                         put("id", "")
                                         put("noLyric", false)
@@ -371,23 +456,29 @@ fun SearchScreen(
                                         }
                                         put("provider", "io.github.andrealtb.coloroslyrics.provider.universal")
                                         put("source", result.source + "/manual")
-                                        put("sessionGeneration", currentGen)
+                                        put("sessionGeneration", effectiveGen)
                                         put("remark", "[CLLUniversal]")
                                     }.toString()
 
-                                    UniversalLyricCache.putManualBinding(context, currentTitle, currentArtist, json)
+                                    UniversalLyricCache.putManualBinding(context, targetTitle, targetArtist, json)
                                     val intent = Intent(UniversalSnapshotStore.ACTION_INJECT_REAL_LYRIC).apply {
+                                        setPackage("android")
                                         putExtra(UniversalSnapshotStore.EXTRA_OWNER_PACKAGE, currentPkg)
-                                        putExtra(UniversalSnapshotStore.EXTRA_GENERATION, currentGen)
+                                        putExtra(UniversalSnapshotStore.EXTRA_GENERATION, effectiveGen)
                                         putExtra(UniversalSnapshotStore.EXTRA_LYRIC_INFO, json)
                                         putExtra("extra_is_manual", true)
-                                        putExtra("extra_track_key", "${currentTitle.trim()}|${currentArtist.trim()}".lowercase())
+                                        putExtra("extra_track_key", target.trackKey)
                                         addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                                         addFlags(0x01000000)
                                     }
                                     context.sendBroadcast(intent)
+                                    val boundMessage = if (isEditingHistory) {
+                                        context.getString(R.string.toast_lyric_bound_for, targetTitle)
+                                    } else {
+                                        context.getString(R.string.toast_lyric_bound)
+                                    }
                                     withContext(Dispatchers.Main) {
-                                        Toast.makeText(context, context.getString(R.string.toast_lyric_bound), Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, boundMessage, Toast.LENGTH_SHORT).show()
                                         onLyricBound()
                                     }
                                 } else {
@@ -475,6 +566,34 @@ fun SearchScreen(
                 }
             }
         }
+    }
+    if (showSongOffset && lyricVersion.isNotBlank()) {
+        val trackLabel = listOf(currentTitle, currentArtist).filter { it.isNotBlank() }.joinToString(" · ")
+        LyricOffsetDialog(
+            title = stringResource(R.string.song_offset_title),
+            label = trackLabel,
+            initialMs = songOffsetMs,
+            minMs = UniversalSongOffsets.MIN_MS,
+            maxMs = UniversalSongOffsets.MAX_MS,
+            normalize = UniversalSongOffsets::normalize,
+            description = stringResource(R.string.song_offset_desc),
+            summary = { value ->
+                context.getString(R.string.song_offset_summary, signedMs(playerOffsetMs), signedMs(value), signedMs(playerOffsetMs + value))
+            },
+            onDismiss = { showSongOffset = false },
+            onSave = { value ->
+                showSongOffset = false
+                context.sendBroadcast(Intent(UniversalSnapshotStore.ACTION_SET_SONG_OFFSET).apply {
+                    setPackage("android")
+                    putExtra(UniversalSnapshotStore.EXTRA_OWNER_PACKAGE, currentPkg)
+                    putExtra(UniversalSnapshotStore.EXTRA_TRACK_KEY, UniversalSongOffsets.trackKey(currentTitle, currentArtist))
+                    putExtra(UniversalSnapshotStore.EXTRA_LYRIC_VERSION, lyricVersion)
+                    putExtra(UniversalSnapshotStore.EXTRA_OFFSET_MS, UniversalSongOffsets.normalize(value))
+                    addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                })
+                Toast.makeText(context, context.getString(R.string.toast_song_offset_applied), Toast.LENGTH_SHORT).show()
+            }
+        )
     }
 }
 
@@ -579,5 +698,55 @@ private fun CandidateFormatTag(
             .padding(horizontal = 8.dp, vertical = 2.dp)
     ) {
         Text(text, fontSize = 11.sp, color = MaterialTheme.colorScheme.onTertiaryContainer)
+    }
+}
+
+/** Current track's lyric timing: player offset + this track's fine-tune = published offset (#31). */
+@Composable
+private fun SongOffsetRow(
+    available: Boolean,
+    playerOffsetMs: Int,
+    songOffsetMs: Int,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(enabled = available, onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    stringResource(R.string.song_offset_title),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = if (available) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline
+                )
+                Text(
+                    if (available) {
+                        stringResource(
+                            R.string.song_offset_summary,
+                            signedMs(playerOffsetMs),
+                            signedMs(songOffsetMs),
+                            signedMs(playerOffsetMs + songOffsetMs)
+                        )
+                    } else {
+                        stringResource(R.string.song_offset_unavailable)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (available) {
+                Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     }
 }

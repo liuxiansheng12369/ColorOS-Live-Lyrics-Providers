@@ -51,6 +51,9 @@
     <string name="filter_system_apps_desc">包含系统用户与系统组件</string>
     <string name="disabled">禁用</string>
     <string name="search_now_playing">正在播放：%1$s - %2$s</string>
+    <string name="search_editing_history">正在编辑：%1$s - %2$s</string>
+    <string name="action_switch_to_playing">切回当前播放</string>
+    <string name="search_no_target_hint">请先播放曲目或从首页历史记录中选择要编辑的歌曲</string>
     <string name="track_placeholder">曲目名称</string>
     <string name="artist_placeholder">歌手</string>
     <string name="action_search">搜索</string>
@@ -60,8 +63,13 @@
     <string name="search_results">找到 %1$d 个歌词候选</string>
     <string name="confirm_no_lyric">确认无词</string>
     <string name="toast_no_lyric">已确认无词，锁屏将保持大封面</string>
+    <string name="toast_no_lyric_for">已为《%1$s》确认无词</string>
     <string name="toast_lyric_bound">已成功绑定歌词！</string>
+    <string name="toast_lyric_bound_for">已为《%1$s》绑定歌词</string>
     <string name="toast_lyric_failed">歌词拉取失败</string>
+    <string name="restore_auto_lyric">恢复自动获取</string>
+    <string name="toast_restore_auto_lyric">已清除这首歌的手动设置，正在重新自动获取</string>
+    <string name="toast_restore_auto_lyric_for">已恢复《%1$s》的自动获取</string>
     <string name="settings_title">设置</string>
     <string name="about_project">关于项目</string>
     <string name="section_source_priority">歌词源优先级</string>
@@ -78,7 +86,10 @@
     <string name="section_local_data">本地数据</string>
     <string name="lyric_cache">歌词缓存</string>
     <string name="cached_songs">已缓存 %1$d 首歌曲</string>
-    <string name="toast_cache_cleared">已请求清理自动歌词缓存</string>
+    <string name="clear_local_data_title">清除本地歌词数据</string>
+    <string name="clear_local_data_warning">此操作不可撤销，将同时清除以下本地数据：\n\n• 自动获取的歌词缓存\n• 首页的近期歌词历史记录\n• 所有手动搜索并绑定的歌词\n• 所有“确认无词”状态\n\n已启用的播放器、歌词源优先级与账号设置不会被清除。</string>
+    <string name="action_confirm_clear">确认清除</string>
+    <string name="toast_cache_cleared">已清除歌词缓存、历史记录与手动绑定</string>
     <string name="section_logs">日志</string>
     <string name="logcat">Logcat</string>
     <string name="logcat_desc">启用后将日志输出到 LSP 日志</string>
@@ -116,4 +127,17 @@
     <string name="format_probing">识别格式…</string>
     <string name="format_apple_uncached">免费源未收录</string>
     <string name="format_none">无歌词</string>
+    <string name="players_offset_hint">点按已启用的播放器可设置歌词时间偏移</string>
+    <string name="lyric_offset_title">歌词时间偏移</string>
+    <string name="lyric_offset_value">%1$s ms</string>
+    <string name="lyric_offset_row">歌词偏移 %1$s ms · %2$s</string>
+    <string name="lyric_offset_desc">正值让歌词整体延后，负值提前，对这个播放器的所有歌词来源生效。播放器上报的进度比实际声音早时（如 Amazon Music），可从 +500 ms 开始试。</string>
+    <string name="lyric_offset_reset">归零</string>
+    <string name="action_save">保存</string>
+    <string name="action_cancel">取消</string>
+    <string name="song_offset_title">本曲歌词时间微调</string>
+    <string name="song_offset_summary">播放器 %1$s + 本曲 %2$s = 实际 %3$s ms</string>
+    <string name="song_offset_unavailable">当前曲目还没有歌词</string>
+    <string name="song_offset_desc">只对这首歌当前这份歌词生效；换成别的歌词或恢复自动获取后不再生效。正值让歌词延后，负值提前。</string>
+    <string name="toast_song_offset_applied">已应用本曲微调</string>
 </resources>

@@ -65,6 +65,9 @@ class UniversalModuleEntry : XposedModule() {
      */
     @Volatile
     private var recentHistory = ""
+    @Volatile
+    private var historyCleared = false
+    private var historyClearedForKey: String? = null
     private val configExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
         Thread({
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
@@ -125,6 +128,17 @@ class UniversalModuleEntry : XposedModule() {
     private val clockQuality = PlaybackClockQuality()
     private val scheduledIdentitySettle = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val fetchBackoffUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val fetchGate = UniversalFetchGate()
+    private val songOffsets = UniversalSongOffsets(java.io.File("/data/system/universal_song_offsets.json"))
+    /** Last offset-shifted payload per player, so repeated metadata pushes do not shift again. */
+    private class OffsetPayload(
+        val base: String,
+        val trackKey: String?,
+        val playerMs: Int,
+        val songRevision: Long,
+        val published: String
+    )
+    private val offsetPayloads = java.util.concurrent.ConcurrentHashMap<String, OffsetPayload>()
     private data class ArtworkSnapshot(
         val source: java.lang.ref.WeakReference<android.graphics.Bitmap>,
         val sourceGenerationId: Int,
@@ -198,7 +212,7 @@ class UniversalModuleEntry : XposedModule() {
         }.getOrNull()
         boundPackages = loadBoundPackages()
         repository.updateBoundFilter(boundPackages, SystemClock.elapsedRealtime())
-        currentSystemContext()?.let(::ensureRequestReceiver)
+        scheduleRequestReceiverRegistration()
         currentSystemContext()?.let { UniversalBridgeBindingNotifier.notify(it, boundPackages) }
         hook(setMetadata)
             .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -451,6 +465,52 @@ class UniversalModuleEntry : XposedModule() {
         publishSnapshot(null)
     }
 
+    /**
+     * [payload] as published to [ownerPackage]'s metadata: shifted by the player's lyric offset
+     * plus the fine-tune set for this track and this lyric ([UniversalSongOffsets]).
+     */
+    private fun withLyricOffset(ownerPackage: String, trackKey: String?, payload: String): String {
+        val playerMs = UniversalFeatureConfig.lyricOffsetMs(ownerPackage)
+        val songTuned = trackKey != null && songOffsets.hasAny(ownerPackage)
+        if (playerMs == 0 && !songTuned) {
+            offsetPayloads.remove(ownerPackage)
+            return payload
+        }
+        val songRevision = songOffsets.revision
+        offsetPayloads[ownerPackage]?.let { last ->
+            if (last.playerMs == playerMs && last.songRevision == songRevision &&
+                last.trackKey == trackKey && last.base == payload) return last.published
+        }
+        val songMs = if (trackKey != null && songTuned) songOffsetFor(ownerPackage, trackKey, payload) else 0
+        val published = UniversalLyricOffset.apply(payload, playerMs + songMs)
+        offsetPayloads[ownerPackage] = OffsetPayload(payload, trackKey, playerMs, songRevision, published)
+        return published
+    }
+
+    private fun songOffsetFor(ownerPackage: String, trackKey: String, payload: String): Int =
+        songOffsets.active(ownerPackage, trackKey, UniversalSongOffsets.lyricVersion(runCatching { JSONObject(payload) }.getOrNull()))
+
+    /** The manual-binding key of the track as shown to the user (see [displayIdentity]). */
+    private fun trackKeyOf(descriptor: TrackDescriptor): String? {
+        val (title, artist) = displayIdentity(descriptor)
+        return title?.takeIf { it.isNotBlank() }?.let { UniversalSongOffsets.trackKey(it, artist) }
+    }
+
+    /** A changed offset republishes the player's current lyric; nothing is searched again. */
+    private fun republishLyricOffset(ownerPackage: String, scope: String) {
+        val record = activeRecords[ownerPackage]
+        val session = repository.snapshot().sessions.find { it.descriptor.ownerPackage == ownerPackage }
+        val stored = session?.let { realLyricsByPackage["$ownerPackage|${it.descriptor.trackGeneration}"] }
+        val songMs = if (session != null && !stored.isNullOrBlank()) {
+            trackKeyOf(session.descriptor)?.let { songOffsetFor(ownerPackage, it, stored) } ?: 0
+        } else 0
+        val republished = record != null && !stored.isNullOrBlank()
+        UniversalDiagnostics.lyricOffsetChanged(ownerPackage, scope, UniversalFeatureConfig.lyricOffsetMs(ownerPackage), songMs, republished)
+        if (record != null && session != null && republished) {
+            overlayMetadata(record, session, cachedMetadataField, cachedLockField, cachedPushMetadataUpdateMethod, force = true)
+        }
+    }
+
     private fun clockLineFallbackActive(ownerPackage: String): Boolean =
         clockLineFallbackEnabled && clockQuality.verdict(ownerPackage) == PlaybackClockQuality.Verdict.COARSE
 
@@ -554,6 +614,12 @@ class UniversalModuleEntry : XposedModule() {
                 if (!cached.isNullOrBlank() && !NoLyricPolicy.isRetryableMiss(cached)) {
                     realJson = updateGeneration(cached, currentGen, ownerPackage)
                     realLyricsByPackage[cacheKey] = realJson
+                } else if (UniversalFetchGate.isPlaceholderLookup(
+                        recordSession.descriptor.title, incomingTitle, recovered?.first, durationMs
+                    )
+                ) {
+                    // The caches were checked above; a placeholder title never reaches the network.
+                    UniversalDiagnostics.fetchSkipped(ownerPackage, currentGen, "placeholder")
                 } else {
                     triggerBackgroundFetch(ownerPackage, title, artist.orEmpty(), album, durationMs, currentGen)
                 }
@@ -564,7 +630,9 @@ class UniversalModuleEntry : XposedModule() {
 
         if (!realJson.isNullOrBlank() && !NoLyricPolicy.isRetryableMiss(realJson)) {
             UniversalDiagnostics.lyricInfoAttached(ownerPackage, currentGen, "metadata-rewrite")
-            return MediaMetadata.Builder(metadata).putString("lyricInfo", realJson).build()
+            // Same identity as the overlay path and the snapshot, so the fine-tune cannot flip between them.
+            val published = withLyricOffset(ownerPackage, trackKeyOf(recordSession.descriptor), realJson)
+            return MediaMetadata.Builder(metadata).putString("lyricInfo", published).build()
         }
 
         return null
@@ -584,14 +652,15 @@ class UniversalModuleEntry : XposedModule() {
             return
         }
         val gen = session.descriptor.trackGeneration
-        val realJson = realLyricsByPackage["$ownerPackage|$gen"]
-        if (realJson.isNullOrBlank() || NoLyricPolicy.isRetryableMiss(realJson)) {
+        val storedJson = realLyricsByPackage["$ownerPackage|$gen"]
+        if (storedJson.isNullOrBlank() || NoLyricPolicy.isRetryableMiss(storedJson)) {
             return
         }
+        val realJson = withLyricOffset(ownerPackage, trackKeyOf(session.descriptor), storedJson)
         val originalMetadata = metadataField?.get(record) as? MediaMetadata ?: return
         val existing = originalMetadata.getString("lyricInfo")
         val genMarker = "\"sessionGeneration\":$gen"
-        if (!force && existing != null && existing.contains("[CLLUniversal]") && existing.contains(genMarker) && (realJson == null || existing == realJson)) {
+        if (!force && existing != null && existing.contains("[CLLUniversal]") && existing.contains(genMarker) && existing == realJson) {
             return
         }
         if (UniversalMetadataOverlayPolicy.shouldPreserveExisting(existing, force)) {
@@ -638,6 +707,24 @@ class UniversalModuleEntry : XposedModule() {
     }
 
 
+    /**
+     * At early boot (`onSystemServerLoaded`) ActivityManagerService is not yet ready, so the
+     * first `registerReceiver` attempt fails. Retry on a short backoff so commands like
+     * `ACTION_CLEAR_CACHE` work right after reboot before any player has emitted metadata.
+     */
+    private fun scheduleRequestReceiverRegistration(attempt: Int = 0) {
+        if (receiverRegistered) return
+        currentSystemContext()?.let(::ensureRequestReceiver)
+        if (receiverRegistered) return
+        val delaysSec = longArrayOf(2L, 5L, 10L, 15L, 30L)
+        if (attempt >= delaysSec.size) return
+        metadataReplayExecutor.schedule(
+            { scheduleRequestReceiverRegistration(attempt + 1) },
+            delaysSec[attempt],
+            java.util.concurrent.TimeUnit.SECONDS
+        )
+    }
+
     private fun ensureRequestReceiver(context: Context) {
         io.github.andrealtb.coloroslyrics.provider.runtimediagnostics.ProviderRuntimeDiagnostics.register(context)
         if (receiverRegistered) return
@@ -649,7 +736,9 @@ class UniversalModuleEntry : XposedModule() {
                     addAction(UniversalSnapshotStore.ACTION_UPDATE_PLAYER_BINDINGS)
                     addAction(UniversalSnapshotStore.ACTION_INJECT_REAL_LYRIC)
                     addAction(UniversalSnapshotStore.ACTION_UPDATE_SOURCE_CONFIG)
+                    addAction(UniversalSnapshotStore.ACTION_SET_SONG_OFFSET)
                     addAction(UniversalSnapshotStore.ACTION_CLEAR_CACHE)
+                    addAction(UniversalSnapshotStore.ACTION_RESTORE_AUTO_LYRIC)
                     addAction(UniversalFeatureConfig.ACTION_UPDATE)
                 }
                 val receiver = object : BroadcastReceiver() {
@@ -659,7 +748,9 @@ class UniversalModuleEntry : XposedModule() {
                                 publishSnapshot(context, force = true)
                             }
                             UniversalFeatureConfig.ACTION_UPDATE -> {
-                                if (UniversalFeatureConfig.consume(intent)) retryMissedTracks()
+                                val change = UniversalFeatureConfig.consume(intent)
+                                if (change.ttmlChanged) retryMissedTracks()
+                                change.offsetPackages.forEach { republishLyricOffset(it, "player") }
                                 publishSnapshot(context, force = true)
                             }
                             UniversalSnapshotStore.ACTION_UPDATE_PLAYER_BINDINGS -> {
@@ -690,28 +781,67 @@ class UniversalModuleEntry : XposedModule() {
                                 }
                             }
                             UniversalSnapshotStore.ACTION_INJECT_REAL_LYRIC -> {
-                                val pkg = intent.getStringExtra(UniversalSnapshotStore.EXTRA_OWNER_PACKAGE) ?: return
+                                val pkg = intent.getStringExtra(UniversalSnapshotStore.EXTRA_OWNER_PACKAGE).orEmpty()
                                 val gen = intent.getLongExtra(UniversalSnapshotStore.EXTRA_GENERATION, -1L)
                                 val lyricInfo = intent.getStringExtra(UniversalSnapshotStore.EXTRA_LYRIC_INFO) ?: return
                                 val isManual = intent.getBooleanExtra("extra_is_manual", false)
                                 val trackKey = intent.getStringExtra("extra_track_key")
-                                if (isManual && !trackKey.isNullOrBlank()) {
+                                val payload = runCatching { JSONObject(lyricInfo) }.getOrNull()
+                                val targetTitle = payload?.optString("songName").orEmpty()
+                                    .ifBlank { trackKey?.substringBefore("|").orEmpty() }
+                                val targetArtist = payload?.optString("artist").orEmpty()
+                                    .ifBlank { trackKey?.substringAfter("|", "").orEmpty() }
+                                if (isManual && !trackKey.isNullOrBlank() && trackKey != "|") {
                                     saveManualBinding(trackKey, lyricInfo)
-                                    val payload = runCatching { JSONObject(lyricInfo) }.getOrNull()
-                                    saveCachedLyric(
-                                        payload?.optString("songName").orEmpty().ifBlank { trackKey.substringBefore("|") },
-                                        payload?.optString("artist").orEmpty().ifBlank { trackKey.substringAfter("|", "") },
-                                        lyricInfo
-                                    )
+                                    saveCachedLyric(targetTitle, targetArtist, lyricInfo)
                                 }
-                                val cacheKey = if (gen > 0) "$pkg|$gen" else pkg
-                                realLyricsByPackage[cacheKey] = publishedPayload(lyricInfo, pkg)
-                                val activeRecord = activeRecords[pkg]
-                                val activeSession = repository.snapshot().sessions.find { it.descriptor.ownerPackage == pkg }
-                                if (activeRecord != null && activeSession != null && (gen <= 0 || activeSession.descriptor.trackGeneration == gen)) {
-                                    overlayMetadata(activeRecord, activeSession, cachedMetadataField, cachedLockField, cachedPushMetadataUpdateMethod, force = true)
+                                val activeSession = pkg.takeIf { it.isNotBlank() }?.let { owner ->
+                                    repository.snapshot().sessions.find { it.descriptor.ownerPackage == owner }
                                 }
-                                publishSnapshot(context)
+                                val (playingTitle, playingArtist) = activeSession?.descriptor?.let(::displayIdentity) ?: (null to null)
+                                val applyLive = activeSession != null && SearchTargetPolicy.shouldApplyToActiveSession(
+                                    isManual = isManual,
+                                    trackKey = trackKey,
+                                    playingTitle = playingTitle,
+                                    playingArtist = playingArtist,
+                                    requestedGeneration = gen,
+                                    activeGeneration = activeSession.descriptor.trackGeneration
+                                )
+                                if (applyLive) {
+                                    val liveGen = activeSession!!.descriptor.trackGeneration
+                                    val cacheKey = if (liveGen > 0) "$pkg|$liveGen" else pkg
+                                    realLyricsByPackage[cacheKey] = publishedPayload(lyricInfo, pkg)
+                                    activeRecords[pkg]?.let { activeRecord ->
+                                        overlayMetadata(activeRecord, activeSession, cachedMetadataField, cachedLockField, cachedPushMetadataUpdateMethod, force = true)
+                                    }
+                                    synchronized(snapshotLock) {
+                                        historyCleared = false
+                                        historyClearedForKey = null
+                                    }
+                                } else if (isManual && targetTitle.isNotBlank()) {
+                                    UniversalLyricHistory.row(
+                                        targetTitle,
+                                        targetArtist,
+                                        lyricSourceOf(payload),
+                                        lyricStatusOf(payload)
+                                    )?.let { row ->
+                                        synchronized(snapshotLock) {
+                                            historyCleared = false
+                                            historyClearedForKey = null
+                                            recentHistory = UniversalLyricHistory.replaceInPlace(recentHistory, row)
+                                        }
+                                    }
+                                }
+                                publishSnapshot(context, force = true)
+                            }
+                            UniversalSnapshotStore.ACTION_SET_SONG_OFFSET -> {
+                                val pkg = intent.getStringExtra(UniversalSnapshotStore.EXTRA_OWNER_PACKAGE) ?: return
+                                val trackKey = intent.getStringExtra(UniversalSnapshotStore.EXTRA_TRACK_KEY)?.takeIf { it.isNotBlank() } ?: return
+                                val version = intent.getStringExtra(UniversalSnapshotStore.EXTRA_LYRIC_VERSION)
+                                    ?.takeIf { it.isNotBlank() } ?: return
+                                songOffsets.set(pkg, trackKey, version, intent.getIntExtra(UniversalSnapshotStore.EXTRA_OFFSET_MS, 0))
+                                republishLyricOffset(pkg, "song")
+                                publishSnapshot(context, force = true)
                             }
                             UniversalSnapshotStore.ACTION_UPDATE_SOURCE_CONFIG -> {
                                 val encoded = intent.getStringExtra(UniversalSnapshotStore.EXTRA_SOURCE_PRIORITY) ?: return
@@ -762,23 +892,66 @@ class UniversalModuleEntry : XposedModule() {
                                 // The home screen shows whether the current player is on the clock fallback.
                                 publishSnapshot(context)
                             }
+                            UniversalSnapshotStore.ACTION_RESTORE_AUTO_LYRIC -> {
+                                val pkg = intent.getStringExtra(UniversalSnapshotStore.EXTRA_OWNER_PACKAGE).orEmpty()
+                                val trackKey = intent.getStringExtra(UniversalSnapshotStore.EXTRA_TRACK_KEY)
+                                    ?.takeIf { it.isNotBlank() && it != "|" } ?: return
+                                val gen = intent.getLongExtra(UniversalSnapshotStore.EXTRA_GENERATION, -1L)
+                                restoreAutomaticLyric(pkg, trackKey, gen)
+                                publishSnapshot(context, force = true)
+                            }
                             UniversalSnapshotStore.ACTION_CLEAR_CACHE -> {
                                 val cleared = UniversalLyricCache.clear()
-                                // Drop negative and missed entries so they can retry, while keeping an
-                                // already-published lyric for the active generation from immediately
-                                // re-fetching on the next 1s playback tick and re-populating the cache.
+                                UniversalManualBindings.clear()
+                                // Drop negative, missed, and manual entries so confirmed "no lyric"
+                                // and manual bindings do not linger in memory, while keeping an
+                                // already-published automatic lyric for the active generation from
+                                // immediately re-fetching on the next 1s playback tick.
+                                val droppedPackages = mutableSetOf<String>()
                                 realLyricsByPackage.entries
                                     .filter { (_, value) ->
                                         runCatching {
                                             val obj = JSONObject(value)
-                                            obj.optBoolean("noLyric", false) || obj.optString("lyric").isBlank()
+                                            obj.optBoolean("noLyric", false) ||
+                                                obj.optString("lyric").isBlank() ||
+                                                obj.optString("source").contains("manual", ignoreCase = true)
                                         }.getOrDefault(true)
                                     }
-                                    .forEach { entry -> realLyricsByPackage.remove(entry.key) }
+                                    .forEach { entry ->
+                                        realLyricsByPackage.remove(entry.key)
+                                        droppedPackages += entry.key.substringBefore('|')
+                                    }
                                 fetchBackoffUntil.clear()
+                                val liveSnapshot = repository.snapshot()
+                                droppedPackages.forEach { pkg ->
+                                    activeRecords[pkg]?.let(::withdrawPublishedLyric)
+                                    val session = liveSnapshot.sessions.find { it.descriptor.ownerPackage == pkg }
+                                    val descriptor = session?.descriptor
+                                    if (descriptor != null && descriptor.playing && boundPackages.contains(pkg)) {
+                                        val (title, artist) = displayIdentity(descriptor)
+                                        if (!title.isNullOrBlank()) {
+                                            triggerBackgroundFetch(
+                                                pkg,
+                                                title,
+                                                artist.orEmpty(),
+                                                descriptor.album,
+                                                descriptor.durationMs,
+                                                descriptor.trackGeneration
+                                            )
+                                        }
+                                    }
+                                }
                                 synchronized(snapshotLock) {
-                                    val snap = latestSnapshotText ?: format(null, 0, 0)
-                                    val updated = upsertCachedSongs(snap)
+                                    recentHistory = ""
+                                    historyCleared = true
+                                    historyClearedForKey = liveSnapshot.selected?.descriptor?.let {
+                                        "${it.ownerPackage}|${it.trackGeneration}"
+                                    }
+                                    val updated = format(
+                                        liveSnapshot.selected,
+                                        liveSnapshot.sessions.size,
+                                        liveSnapshot.selectionRevision
+                                    )
                                     latestSnapshotText = updated
                                     (c ?: context ?: currentSystemContext())?.let { ctx ->
                                         sendSnapshotBroadcast(ctx, updated, cacheCleared = cleared.songs, force = true)
@@ -826,7 +999,12 @@ class UniversalModuleEntry : XposedModule() {
             val snapshot = repository.snapshot()
             val descriptor = snapshot.selected?.descriptor
             val lyricPayload = descriptor?.let { lyricPayloadFor(it.ownerPackage, it.trackGeneration) }
-            if (descriptor != null && boundPackages.contains(descriptor.ownerPackage)) {
+            val currentKey = descriptor?.let { "${it.ownerPackage}|${it.trackGeneration}" }
+            if (historyCleared && currentKey != null && currentKey != historyClearedForKey) {
+                historyCleared = false
+                historyClearedForKey = null
+            }
+            if (!historyCleared && descriptor != null && boundPackages.contains(descriptor.ownerPackage)) {
                 val (title, artist) = displayIdentity(descriptor)
                 UniversalLyricHistory.row(
                     title,
@@ -1050,7 +1228,18 @@ class UniversalModuleEntry : XposedModule() {
                 descriptor != null && wordTimingEnabled && rawLyricEnabled && clockLineFallbackActive(descriptor.ownerPackage)
             ).append('\n')
             append("cachedSongs=").append(UniversalLyricCache.getCacheCount()).append('\n')
+            val lyricVersion = UniversalSongOffsets.lyricVersion(lyricPayload)
+            val trackKey = displayTitle?.takeIf { it.isNotBlank() }?.let { UniversalSongOffsets.trackKey(it, displayArtist) }
+            append(UniversalSnapshotStore.SNAPSHOT_PLAYER_OFFSET).append('=')
+                .append(descriptor?.let { UniversalFeatureConfig.lyricOffsetMs(it.ownerPackage) } ?: 0).append('\n')
+            append(UniversalSnapshotStore.SNAPSHOT_SONG_OFFSET).append('=').append(
+                if (descriptor != null && trackKey != null) songOffsets.active(descriptor.ownerPackage, trackKey, lyricVersion) else 0
+            ).append('\n')
+            append(UniversalSnapshotStore.SNAPSHOT_LYRIC_VERSION).append('=').append(lyricVersion.orEmpty()).append('\n')
             append(UniversalFeatureConfig.snapshotLines())
+            if (historyCleared) {
+                append(UniversalLyricHistory.SNAPSHOT_HISTORY_CLEARED).append("=true\n")
+            }
             append(UniversalLyricHistory.snapshotLines(recentHistory))
         }
     }
@@ -1113,10 +1302,19 @@ class UniversalModuleEntry : XposedModule() {
         val previousBackoff = fetchBackoffUntil[fetchKey] ?: 0L
         if (now < previousBackoff) return
         fetchBackoffUntil[fetchKey] = now + 5_000L
+        // The worker is single-threaded: a lookup for a track the player has already left
+        // must not hold up the current one.
+        fetchGate.register(ownerPackage, title, artist)
+        val superseded = { fetchGate.isSuperseded(ownerPackage, title, artist) }
 
         backgroundExecutor.execute {
             runCatching {
                 android.os.StrictMode.setThreadPolicy(android.os.StrictMode.ThreadPolicy.LAX)
+                if (superseded()) {
+                    UniversalDiagnostics.fetchSkipped(ownerPackage, generation, "superseded stage=queued")
+                    fetchBackoffUntil.remove(fetchKey)
+                    return@execute
+                }
                 val manualKey = bindingKey(title, artist)
                 val manual = loadManualBinding(manualKey)
                 if (!manual.isNullOrBlank()) {
@@ -1167,7 +1365,18 @@ class UniversalModuleEntry : XposedModule() {
                     durationMs = durationMs,
                     generation = generation
                 )
-                val report = aggregator.fetchFirst(query, sourcePriority, preferWordTiming = wordTimingEnabled, preferTtml = UniversalFeatureConfig.ttmlFirst)
+                val report = aggregator.fetchFirst(
+                    query,
+                    sourcePriority,
+                    preferWordTiming = wordTimingEnabled,
+                    preferTtml = UniversalFeatureConfig.ttmlFirst,
+                    isCancelled = superseded
+                )
+                if (report.cancelled) {
+                    UniversalDiagnostics.fetchSkipped(ownerPackage, generation, "superseded stage=network " + report.reason)
+                    fetchBackoffUntil.remove(fetchKey)
+                    return@execute
+                }
                 val result = report.result
                 val instrumental = result != null && io.github.andrealtb.coloroslyrics.provider.universal.api.SongMatchScorer.isInstrumentalOrCreditsOnly(result.lyric)
                 val usable = result != null && result.lyric.isNotBlank() && !instrumental
@@ -1297,7 +1506,11 @@ class UniversalModuleEntry : XposedModule() {
         if (replay) replayMetadataForGeneration(ownerPackage, generation)
         // The track may already have been skipped, so its row takes the result where it stands.
         UniversalLyricHistory.row(title, artist, lyricSourceOf(payload), lyricStatusOf(payload))?.let { row ->
-            synchronized(snapshotLock) { recentHistory = UniversalLyricHistory.replaceInPlace(recentHistory, row) }
+            synchronized(snapshotLock) {
+                historyCleared = false
+                historyClearedForKey = null
+                recentHistory = UniversalLyricHistory.replaceInPlace(recentHistory, row)
+            }
         }
         publishSnapshot(null)
         // The first callback can race SystemUI's notification/card creation.
@@ -1469,20 +1682,71 @@ class UniversalModuleEntry : XposedModule() {
         return (lines + ("cachedSongs=" + count)).joinToString("\n").trimEnd() + "\n"
     }
 
-    private fun loadManualBinding(key: String): String? {
-        val file = java.io.File("/data/system/universal_manual_bindings.json")
-        if (!file.isFile) return null
-        return runCatching {
-            JSONObject(file.readText()).optString(key).takeIf { it.isNotBlank() }
-        }.getOrNull()
-    }
+    private fun loadManualBinding(key: String): String? = UniversalManualBindings.get(key)
 
     private fun saveManualBinding(key: String, jsonStr: String) {
-        runCatching {
-            val file = java.io.File("/data/system/universal_manual_bindings.json")
-            val obj = if (file.isFile) JSONObject(file.readText()) else JSONObject()
-            obj.put(key, jsonStr)
-            file.writeText(obj.toString())
+        UniversalManualBindings.put(key, jsonStr)
+    }
+
+    /**
+     * Undoes a manual choice for one track (#30): drops its manual binding (a chosen lyric or a
+     * confirmed "no lyric"), its cached lyric, which a manual choice also writes, and its per-song
+     * fine-tunes (#31). When the track is playing, its published lyric is withdrawn and fetched
+     * again automatically.
+     */
+    private fun restoreAutomaticLyric(ownerPackage: String, trackKey: String, generation: Long) {
+        val title = trackKey.substringBefore('|')
+        val artist = trackKey.substringAfter('|', "")
+        val hadBinding = UniversalManualBindings.remove(trackKey)
+        val hadCache = UniversalLyricCache.remove(title, artist)
+        val songTunes = songOffsets.removeTrack(trackKey)
+        val session = ownerPackage.takeIf { it.isNotBlank() }?.let { pkg ->
+            repository.snapshot().sessions.find { it.descriptor.ownerPackage == pkg }
+        }
+        val descriptor = session?.descriptor
+        val cacheKey = descriptor?.let { "$ownerPackage|${it.trackGeneration}" }
+        val identity = descriptor?.let(::displayIdentity)?.let { (t, a) ->
+            t?.takeIf { it.isNotBlank() }?.let { it to a.orEmpty() }
+        }
+        val playing = descriptor != null && cacheKey != null && identity != null &&
+            SearchTargetPolicy.matchesTrack(trackKey, identity.first, identity.second)
+        if (playing) {
+            realLyricsByPackage.remove(cacheKey)
+            fetchBackoffUntil.remove(cacheKey)
+            activeRecords[ownerPackage]?.let(::withdrawPublishedLyric)
+            triggerBackgroundFetch(
+                ownerPackage,
+                identity!!.first,
+                identity.second,
+                descriptor!!.album,
+                descriptor.durationMs,
+                descriptor.trackGeneration
+            )
+        } else if (title.isNotBlank()) {
+            synchronized(snapshotLock) {
+                recentHistory = UniversalLyricHistory.removeTitle(recentHistory, title)
+            }
+        }
+        UniversalDiagnostics.autoLyricRestored(ownerPackage, hadBinding, hadCache, songTunes, playing)
+    }
+
+    /** Removes this module's lyricInfo from the player's current metadata; a player's own is kept. */
+    private fun withdrawPublishedLyric(record: Any) {
+        if (isOverriding.get() == true) return
+        val metadataField = cachedMetadataField ?: return
+        val original = runCatching { metadataField.get(record) as? MediaMetadata }.getOrNull() ?: return
+        val existing = original.getString("lyricInfo") ?: return
+        if (UniversalMetadataOverlayPolicy.shouldPreserveExisting(existing, force = false)) return
+        try {
+            isOverriding.set(true)
+            runCatching {
+                val updated = MediaMetadata.Builder(original).putString("lyricInfo", null).build()
+                val lock = cachedLockField?.get(record) ?: record
+                synchronized(lock) { metadataField.set(record, updated) }
+                cachedPushMetadataUpdateMethod?.invoke(record)
+            }
+        } finally {
+            isOverriding.set(false)
         }
     }
 

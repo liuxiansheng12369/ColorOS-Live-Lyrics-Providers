@@ -117,6 +117,31 @@ internal object UniversalDiagnostics {
        )
    }
 
+   /** A lookup that was not run, or stopped early: `superseded` by another track, or a `placeholder`. */
+   fun fetchSkipped(ownerPackage: String, generation: Long, reason: String) {
+       StructuredDiagnostics.logInfo(
+           DiagnosticEvent(
+               component = COMPONENT,
+               area = "lyrics",
+               event = "FETCH_SKIPPED",
+               generation = generation,
+                session = "fetch|$ownerPackage|$generation",
+                reason = "package=$ownerPackage $reason"
+           )
+       )
+   }
+
+   fun autoLyricRestored(ownerPackage: String, hadBinding: Boolean, hadCache: Boolean, songTunes: Int, refetch: Boolean) {
+       StructuredDiagnostics.logInfo(
+           DiagnosticEvent(
+               component = COMPONENT,
+               area = "lyrics",
+               event = "AUTO_LYRIC_RESTORED",
+               reason = "package=$ownerPackage hadBinding=$hadBinding hadCache=$hadCache songTunes=$songTunes refetch=$refetch"
+           )
+       )
+   }
+
    fun fetchEmpty(ownerPackage: String, generation: Long, reason: String) {
        StructuredDiagnostics.logWarning(
            DiagnosticEvent(
@@ -142,6 +167,17 @@ internal object UniversalDiagnostics {
            )
        )
    }
+
+    fun lyricOffsetChanged(ownerPackage: String, scope: String, playerMs: Int, songMs: Int, republished: Boolean) {
+        StructuredDiagnostics.logInfo(
+            DiagnosticEvent(
+                component = COMPONENT,
+                area = "lyrics",
+                event = "LYRIC_OFFSET_CHANGED",
+                reason = "package=$ownerPackage scope=$scope playerMs=$playerMs songMs=$songMs republished=$republished"
+            )
+        )
+    }
 
     fun sourceConfigUpdated(priority: List<String>) {
         StructuredDiagnostics.logInfo(
