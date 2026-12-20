@@ -23,7 +23,7 @@ concurrency:
 
 env:
   UPSTREAM_URL: https://github.com/Andrea-lyz/ColorOS-Live-Lyrics-Providers.git
-  BUILD_TYPE: ${{ inputs.build-type || 'release' }}
+  FORCE_BUILD: ${{ inputs.force || 'false' }}
   GITEE_OWNER: luminous-brightness
   GITEE_REPO: ColorOS-Live-Lyrics-Providers
 
@@ -57,7 +57,7 @@ jobs:
           AHEAD=$(git rev-list --count upstream/main..HEAD)
           echo "上游新提交 $BEHIND 条，本地独有提交 $AHEAD 条"
 
-          if [[ "$BEHIND" -eq 0 && "$FORCE_BUILD" != "true" ]]; then
+          if [[ "$BEHIND" -eq 0 && "${FORCE_BUILD:-false}" != "true" ]]; then
             echo "上游无新提交，跳过构建"
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -200,21 +200,22 @@ jobs:
         run: |
           set -euo pipefail
           : "${GITEE_TOKEN:?缺少 Secret：GITEE_TOKEN}"
-          # gitee_mirror.py 的创建分支写死 master，而 Gitee 仓库只有 main。
-          # 先按 main 把 Release 建好，脚本上传时就会走“已存在”分支，不再自己创建。
+          # gitee_mirror.py 建 Release 时把 target_commitish 写死成 master，
+          # 而 Gitee 仓库只有 main，导致每次创建都失败、附件一个也没传上去。
+          # 先按 main 把 Release 建好，脚本上传时就会走“已存在”分支。
           code=$(curl -sS -o "$RUNNER_TEMP/rel.json" -w '%{http_code}' --max-time 60 \
             -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases" \
             --data-urlencode "access_token=${GITEE_TOKEN}" \
             --data-urlencode "tag_name=build-${{ steps.stamp.outputs.tag }}" \
             --data-urlencode "name=Build ${{ steps.stamp.outputs.label }}" \
             --data-urlencode "target_commitish=main" \
-            --data-urlencode "body=Gitee 镜像构建（与 GitHub Release build-${{ steps.stamp.outputs.tag }} 内容一致）" \
-            --data-urlencode "prerelease=true")
+            --data-urlencode "body=Gitee 镜像构建，内容与 GitHub Release build-${{ steps.stamp.outputs.tag }} 一致" \
+            --data-urlencode "prerelease=true") || code=000
           echo "预建 Release HTTP $code"
-          head -c 300 "$RUNNER_TEMP/rel.json" || true
+          head -c 300 "$RUNNER_TEMP/rel.json" 2>/dev/null || true
           echo
           if [ "$code" != "201" ] && [ "$code" != "400" ]; then
-            echo "::warning::预建 Gitee Release 返回 $code，继续尝试上传"
+            echo "::warning::预建 Gitee Release 返回 $code"
           fi
 
       - name: 同步附件到 Gitee 镜像
