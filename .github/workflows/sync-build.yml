@@ -226,11 +226,24 @@ jobs:
               || echo 0)
             REV=$((PREV + 1))
           fi
+          # ① 按 APK 实际元信息生成条目
           python3 .github/scripts/gen_catalog.py \
             --apk-dir collected-apks \
             --repo "${{ github.repository }}" \
             --tag "build-${{ steps.stamp.outputs.tag }}" \
             --commit "${{ github.sha }}" \
+            --key "$RUNNER_TEMP/catalog.pem" \
+            --key-id cll-catalog-liuxiansheng-2026a \
+            --revision "$REV" \
+            --out "$RUNNER_TEMP/catalog-raw.json"
+          # ② 把 release/notes/<模块>/<版本>.md 填进 releaseNotes
+          python3 .github/scripts/inject_notes.py \
+            --catalog "$RUNNER_TEMP/catalog-raw.json" \
+            --notes-dir release/notes \
+            --out "$RUNNER_TEMP/catalog-noted.json"
+          # ③ payload 变了，重新签名（复用 gen_catalog 的签名通道）
+          python3 .github/scripts/gen_catalog.py \
+            --resign-from "$RUNNER_TEMP/catalog-noted.json" \
             --key "$RUNNER_TEMP/catalog.pem" \
             --key-id cll-catalog-liuxiansheng-2026a \
             --revision "$REV" \
