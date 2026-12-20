@@ -178,6 +178,8 @@ jobs:
 
       - name: 同步代码到 Gitee 镜像
         if: steps.sync.outputs.changed == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
@@ -189,6 +191,8 @@ jobs:
 
       - name: 同步附件到 Gitee 镜像
         if: steps.sync.outputs.changed == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
