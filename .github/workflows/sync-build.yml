@@ -23,7 +23,8 @@ concurrency:
 
 env:
   UPSTREAM_URL: https://github.com/Andrea-lyz/ColorOS-Live-Lyrics-Providers.git
-  FORCE_BUILD: ${{ inputs.force || 'false' }}
+  # push 到 .github/trigger 视为手动请求，一律重建；定时任务仍只看上游有无新提交
+  FORCE_BUILD: ${{ github.event_name == 'push' || inputs.force == true }}
   GITEE_OWNER: luminous-brightness
   GITEE_REPO: ColorOS-Live-Lyrics-Providers
 
