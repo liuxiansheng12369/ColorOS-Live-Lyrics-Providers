@@ -63,7 +63,16 @@ jobs:
 
           if [[ "$BEHIND" -gt 0 ]]; then
             git merge --ff-only upstream/main || git merge --no-edit -X ours upstream/main
-            git push origin HEAD:main
+            # GITHUB_TOKEN 没有 workflows 权限：剥离上游对 .github/workflows 的改动，防止推送被拒
+            if ! git diff --quiet origin/main -- .github/workflows; then
+              echo "上游改了 .github/workflows，恢复为本仓库版本后再推送"
+              git rm -r -q --ignore-unmatch .github/workflows >/dev/null 2>&1 || true
+              git checkout origin/main -- .github/workflows
+              git commit -q --amend --no-edit
+            fi
+            if ! git push origin HEAD:main; then
+              echo "::warning::main 回写失败（构建继续）"
+            fi
             echo "已同步到 $(git rev-parse --short HEAD)"
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
