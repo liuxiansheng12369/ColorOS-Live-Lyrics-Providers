@@ -23,7 +23,9 @@ concurrency:
 
 env:
   UPSTREAM_URL: https://github.com/Andrea-lyz/ColorOS-Live-Lyrics-Providers.git
-  FORCE_BUILD: ${{ github.event_name == 'push' || inputs.force || false }}
+  BUILD_TYPE: ${{ inputs.build-type || 'release' }}
+  GITEE_OWNER: luminous-brightness
+  GITEE_REPO: ColorOS-Live-Lyrics-Providers
 
 jobs:
   sync-and-build:
@@ -186,20 +188,46 @@ jobs:
           set -euo pipefail
           : "${GITEE_TOKEN:?缺少 Secret：GITEE_TOKEN}"
           git push -q --force \
-            "https://luminous-brightness:${GITEE_TOKEN}@gitee.com/luminous-brightness/ColorOS-Live-Lyrics-Providers.git" \
+            "https://luminous-brightness:${GITEE_TOKEN}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
             "HEAD:main"
+
+      - name: 预建 Gitee Release
+        if: steps.sync.outputs.changed == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${GITEE_TOKEN:?缺少 Secret：GITEE_TOKEN}"
+          # gitee_mirror.py 的创建分支写死 master，而 Gitee 仓库只有 main。
+          # 先按 main 把 Release 建好，脚本上传时就会走“已存在”分支，不再自己创建。
+          code=$(curl -sS -o "$RUNNER_TEMP/rel.json" -w '%{http_code}' --max-time 60 \
+            -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases" \
+            --data-urlencode "access_token=${GITEE_TOKEN}" \
+            --data-urlencode "tag_name=build-${{ steps.stamp.outputs.tag }}" \
+            --data-urlencode "name=Build ${{ steps.stamp.outputs.label }}" \
+            --data-urlencode "target_commitish=main" \
+            --data-urlencode "body=Gitee 镜像构建（与 GitHub Release build-${{ steps.stamp.outputs.tag }} 内容一致）" \
+            --data-urlencode "prerelease=true")
+          echo "预建 Release HTTP $code"
+          head -c 300 "$RUNNER_TEMP/rel.json" || true
+          echo
+          if [ "$code" != "201" ] && [ "$code" != "400" ]; then
+            echo "::warning::预建 Gitee Release 返回 $code，继续尝试上传"
+          fi
 
       - name: 同步附件到 Gitee 镜像
         if: steps.sync.outputs.changed == 'true'
         continue-on-error: true
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
           set -euo pipefail
           : "${GITEE_TOKEN:?缺少 Secret：GITEE_TOKEN}"
           python3 .github/scripts/gitee_mirror.py upload \
-            --repo ColorOS-Live-Lyrics-Providers \
+            --repo ${GITEE_REPO} \
             --tag "build-${{ steps.stamp.outputs.tag }}" \
             --dir collected-apks \
             --name "Build ${{ steps.stamp.outputs.label }}"
@@ -255,7 +283,7 @@ jobs:
           set -euo pipefail
           python3 .github/scripts/gitee_mirror.py urls \
             --catalog "$RUNNER_TEMP/catalog-stable.json" \
-            --repo ColorOS-Live-Lyrics-Providers \
+            --repo ${GITEE_REPO} \
             --tag "build-${{ steps.stamp.outputs.tag }}" \
             --key "$RUNNER_TEMP/catalog.pem" \
             --key-id cll-catalog-liuxiansheng-2026a \
@@ -280,7 +308,7 @@ jobs:
           git push -q "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git" store-catalog --force
           if [ -n "${GITEE_TOKEN:-}" ]; then
             git push -q --force \
-              "https://luminous-brightness:${GITEE_TOKEN}@gitee.com/luminous-brightness/ColorOS-Live-Lyrics-Providers.git" \
+              "https://luminous-brightness:${GITEE_TOKEN}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
               store-catalog:store-catalog || echo "::warning::Gitee 目录分支同步失败，不影响 GitHub 侧发布"
           fi
 
