@@ -1,0 +1,128 @@
+name: Gitee 镜像同步
+
+# 独立镜像任务：不依赖“这次上游是否有变化”。
+# 原设计里 main / store-catalog / Release 的 Gitee 推送都挂在 steps.sync.outputs.changed 后面，
+# 上游长期没新提交时整个推送被跳过，Gitee 镜像会一直停在最后一次构建；
+# “商店目录续签”也只推 GitHub，不推 Gitee，镜像目录 revision 会越落越远。
+
+on:
+  schedule:
+    - cron: '10 11 * * *'   # 每天 19:10 北京时间（锴开上游任务）
+  workflow_dispatch:
+    inputs:
+      backfill_release:
+        description: '补传某个 GitHub Release 到 Gitee（填 tag，留空跳过）'
+        required: false
+        default: ''
+  workflow_run:
+    workflows: ["上游同步与自动构建", "商店目录续签"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-gitee
+  cancel-in-progress: false
+
+env:
+  GITEE_OWNER: luminous-brightness
+  GITEE_REPO: ColorOS-Live-Lyrics-Providers
+
+jobs:
+  mirror:
+    name: 推送 main 与 store-catalog 到 Gitee
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 推送 main
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${GITEE_TOKEN:?缺少 Secret：GITEE_TOKEN}"
+          git push -q --force \
+            "https://${GITEE_OWNER}:${GITEE_TOKEN}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
+            "HEAD:refs/heads/main"
+          echo "main 已推送"
+
+      - name: 推送 store-catalog
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${GITEE_TOKEN:?缺少 Secret：GITEE_TOKEN}"
+          if git fetch -q origin store-catalog:refs/remotes/origin/store-catalog 2>/dev/null; then
+            git push -q --force \
+              "https://${GITEE_OWNER}:${GITEE_TOKEN}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
+              "refs/remotes/origin/store-catalog:refs/heads/store-catalog"
+            echo "store-catalog 已推送"
+          else
+            echo "未找到 store-catalog 分支，跳过"
+          fi
+
+      - name: 校验两侧目录 revision
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, os, urllib.request
+          owner = os.environ["GITEE_OWNER"]
+          repo = os.environ["GITEE_REPO"]
+          urls = [
+              ("github", "https://raw.githubusercontent.com/liuxiansheng12369/%s/store-catalog/catalog/stable.json" % repo),
+              ("gitee ", "https://gitee.com/%s/%s/raw/store-catalog/catalog/stable.json" % (owner, repo)),
+          ]
+          for name, url in urls:
+              try:
+                  env = json.loads(urllib.request.urlopen(url, timeout=30).read().decode("utf-8"))
+                  payload = json.loads(base64.b64decode(env["payload"]))
+                  print("%s revision=%s entries=%d" % (name, payload.get("catalogRevision"), len(payload.get("entries", []))))
+              except Exception as exc:
+                  print("%s 读取失败：%s" % (name, exc))
+          PY
+
+  backfill:
+    name: 补传 Release 到 Gitee
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.backfill_release != ''
+    needs: mirror
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: 检出
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 下载 GitHub Release 附件
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "${{ github.event.inputs.backfill_release }}" \
+            --repo "${{ github.repository }}" \
+            --dir release-assets \
+            --pattern '*.apk'
+          ls -lh release-assets
+
+      - name: 上传到 Gitee 同名 Release
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${GITEE_TOKEN:?缺少 Secret：GITEE_TOKEN}"
+          python3 .github/scripts/gitee_mirror.py upload \
+            --repo "${GITEE_REPO}" \
+            --tag "${{ github.event.inputs.backfill_release }}" \
+            --dir release-assets \
+            --name "Build ${{ github.event.inputs.backfill_release }}"
+
+      - name: 清理
+        if: always()
+        run: rm -rf release-assets || true
