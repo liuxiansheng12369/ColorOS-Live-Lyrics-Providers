@@ -6,6 +6,7 @@
 
 package io.github.andrealtb.coloroslyrics.provider.netease
 
+import io.github.andrealtb.coloroslyrics.provider.core.model.LyricDocument
 import io.github.andrealtb.coloroslyrics.provider.core.model.TrackIdentity
 import io.github.andrealtb.coloroslyrics.provider.parser.lrc.model.RichLyricLine
 import org.junit.Assert.assertEquals
@@ -76,12 +77,9 @@ class NeteaseLyricInfoPublisherTest {
     private fun samplePublication(id: String, title: String): NeteasePublication =
         NeteasePublication(
             track = TrackIdentity(id = id, title = title, artist = "周杰伦"),
-            lines = listOf(
-                RichLyricLine(
-                    begin = 1000L,
-                    end = 2000L,
-                    duration = 1000L,
-                    text = title
+            document = requireNotNull(
+                LyricDocument.of(
+                    listOf(RichLyricLine(begin = 1000L, end = 2000L, text = title))
                 )
             ),
             generation = 1L,
